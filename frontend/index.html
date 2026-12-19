@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TipJar</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 560px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: .25rem; }
+  .card { border: 1px solid #8884; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+  input, button { font: inherit; padding: .5rem .75rem; border-radius: 8px; border: 1px solid #8886; }
+  input { width: 100%; box-sizing: border-box; margin: .25rem 0 .5rem; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  code { word-break: break-all; }
+  #status { min-height: 1.5em; }
+  ul { padding-left: 1.2rem; }
+</style>
+</head>
+<body>
+<h1>TipJar</h1>
+<p>Sepolia testnet. Tips go to the contract; only the owner can withdraw.</p>
+
+<div class="card">
+  <label>Contract address
+    <input id="addr" placeholder="0x...">
+  </label>
+  <button id="load">Load</button>
+  <p>Owner: <code id="owner">-</code></p>
+  <p>Jar balance: <strong id="bal">-</strong> ETH</p>
+</div>
+
+<div class="card">
+  <button id="connect">Connect wallet</button>
+  <p>Connected: <code id="me">-</code></p>
+  <label>Tip amount (ETH)
+    <input id="amt" value="0.001" inputmode="decimal">
+  </label>
+  <button id="tip" disabled>Send tip</button>
+  <button id="withdraw" disabled>Withdraw (owner only)</button>
+  <p id="status"></p>
+</div>
+
+<div class="card">
+  <strong>Recent tips</strong>
+  <ul id="tips"><li>-</li></ul>
+</div>
+
+<script type="module">
+import { createPublicClient, createWalletClient, custom, http, isAddress, parseEther, formatEther }
+  from "https://esm.sh/viem@2";
+import { sepolia } from "https://esm.sh/viem@2/chains";
+
+const abi = [
+  { type: "function", name: "owner", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
+  { type: "function", name: "withdraw", stateMutability: "nonpayable", inputs: [], outputs: [] },
+  { type: "event", name: "Tipped", inputs: [
+    { name: "from", type: "address", indexed: true },
+    { name: "amount", type: "uint256", indexed: false } ] },
+];
+
+// ponytail: public RPC for reads; swap in your Infura/Alchemy URL if it rate-limits.
+const pub = createPublicClient({ chain: sepolia, transport: http("https://ethereum-sepolia-rpc.publicnode.com") });
+const $ = (id) => document.getElementById(id);
+const say = (msg) => { $("status").textContent = msg; };
+
+let contract = null, account = null, owner = null, wallet = null;
+
+try { $("addr").value = localStorage.getItem("tipjar") || ""; } catch {}
+
+function refreshButtons() {
+  const ready = contract && account;
+  $("tip").disabled = !ready;
+  $("withdraw").disabled = !(ready && owner && account.toLowerCase() === owner.toLowerCase());
+}
+
+async function load() {
+  const a = $("addr").value.trim();
+  if (!isAddress(a)) return say("That is not a valid address.");
+  contract = a;
+  try { localStorage.setItem("tipjar", a); } catch {}
+  try {
+    owner = await pub.readContract({ address: contract, abi, functionName: "owner" });
+    $("owner").textContent = owner;
+    $("bal").textContent = formatEther(await pub.getBalance({ address: contract }));
+    await loadTips();
+    say("");
+  } catch (e) {
+    say("Could not read the contract. Is this a TipJar on Sepolia?");
+  }
+  refreshButtons();
+}
+
+async function loadTips() {
+  const list = $("tips");
+  list.replaceChildren();
+  try {
+    const head = await pub.getBlockNumber();
+    const logs = await pub.getContractEvents({
+      address: contract, abi, eventName: "Tipped",
+      fromBlock: head > 9000n ? head - 9000n : 0n, toBlock: head,
+    });
+    if (!logs.length) { list.append(Object.assign(document.createElement("li"), { textContent: "No tips in the last ~9000 blocks." })); return; }
+    for (const l of logs.slice(-10).reverse()) {
+      const li = document.createElement("li");
+      li.textContent = `${l.args.from.slice(0, 8)}… tipped ${formatEther(l.args.amount)} ETH`;
+      list.append(li);
+    }
+  } catch {
+    list.append(Object.assign(document.createElement("li"), { textContent: "Could not load tips (RPC range limit)." }));
+  }
+}
+
+async function connect() {
+  if (!window.ethereum) return say("No wallet found. Install MetaMask.");
+  wallet = createWalletClient({ chain: sepolia, transport: custom(window.ethereum) });
+  try {
+    [account] = await wallet.requestAddresses();
+    await wallet.switchChain({ id: sepolia.id });
+    $("me").textContent = account;
+    say("");
+  } catch (e) {
+    say(e.shortMessage || "Wallet connection rejected.");
+  }
+  refreshButtons();
+}
+
+async function send(label, req) {
+  try {
+    say(`${label}: confirm in your wallet...`);
+    const hash = await req();
+    say(`Sent. Waiting for confirmation... ${hash.slice(0, 12)}…`);
+    const r = await pub.waitForTransactionReceipt({ hash });
+    say(r.status === "success" ? `${label} confirmed.` : `${label} failed on-chain.`);
+    await load();
+  } catch (e) {
+    say(e.shortMessage || `${label} cancelled or failed.`);
+  }
+}
+
+$("load").onclick = load;
+$("connect").onclick = connect;
+$("tip").onclick = () => {
+  let value;
+  try { value = parseEther($("amt").value); } catch { return say("Enter a valid ETH amount."); }
+  if (value <= 0n) return say("Tip must be more than 0.");
+  send("Tip", () => wallet.sendTransaction({ account, to: contract, value }));
+};
+$("withdraw").onclick = () =>
+  send("Withdraw", () => wallet.writeContract({ account, address: contract, abi, functionName: "withdraw" }));
+
+if ($("addr").value) load();
+</script>
+</body>
+</html>
